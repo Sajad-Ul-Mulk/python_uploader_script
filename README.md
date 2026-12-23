@@ -9,8 +9,7 @@ The script connects directly to the server. If the server is only reachable thro
 - Creates missing folders on the server.
 - Skips a file that already exists at the destination. Existing server files are not overwritten or deleted.
 - Skips symbolic links.
-- Uploads several files at the same time. The default is 4.
-- Shows one live summary: finished files, overall percent, and the files uploading now.
+- Shows one live summary: finished files, overall percent, and the file uploading now.
 - Records finished files in `upload_progress.txt`. If the connection drops, run the same command again and the upload continues from the first file that did not finish.
 
 A file that was interrupted mid-transfer is sent again. A file that was already complete on the server is left unchanged.
@@ -54,7 +53,6 @@ Useful flags:
 python upload_via_ssh.py --help
 python upload_via_ssh.py --dry-run
 python -u upload_via_ssh.py --accept-new-host-key
-python -u upload_via_ssh.py --workers 4
 ```
 
 `--dry-run` lists the files without connecting. `--accept-new-host-key` trusts an unseen server key without asking.
@@ -66,7 +64,6 @@ Command-line flags override `settings.local.py`:
 - `--host`
 - `--port`
 - `--username`
-- `--workers`
 
 ## Resume
 

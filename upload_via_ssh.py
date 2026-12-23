@@ -9,8 +9,6 @@ all traffic). This script opens a normal SSH connection and uploads.
      Finished files are recorded in upload_progress.txt. If the connection
      drops, run the same command again and the upload continues from the
      first file that did not finish.
-     Several files are uploaded at the same time. Use --workers to change
-     how many.
 
 Put server details in settings.local.py, which stays on this computer and is
 not committed. Command-line flags override those values.
@@ -28,7 +26,6 @@ import getpass
 import importlib.util
 import os
 import posixpath
-import queue
 import stat
 import sys
 import threading
@@ -55,8 +52,6 @@ SETTINGS = {
 }
 
 CONNECT_TIMEOUT = 30
-DEFAULT_WORKERS = 4
-MAX_WORKERS = 16
 PROGRESS_FILE = Path(__file__).resolve().parent / "upload_progress.txt"
 LOCAL_SETTINGS_FILE = Path(__file__).resolve().parent / "settings.local.py"
 
@@ -104,11 +99,6 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="List what would be uploaded without connecting",
     )
-    parser.add_argument(
-        "--workers",
-        type=int,
-        help=f"Files to upload at the same time (default {DEFAULT_WORKERS}, max {MAX_WORKERS})",
-    )
     return parser.parse_args()
 
 
@@ -130,10 +120,7 @@ def resolve_settings(args: argparse.Namespace) -> dict:
         "remote_dir": args.remote or SETTINGS["remote_dir"],
         "accept_new_host_key": args.accept_new_host_key,
         "dry_run": args.dry_run,
-        "workers": args.workers if args.workers is not None else DEFAULT_WORKERS,
     }
-    if settings["workers"] < 1 or settings["workers"] > MAX_WORKERS:
-        raise SystemExit(f"--workers must be between 1 and {MAX_WORKERS}.")
     _require(settings)
     if not settings["dry_run"]:
         _prompt_secrets(settings)
@@ -554,10 +541,6 @@ class ProgressLog:
             self.done.add(rel)
             self.started.discard(rel)
 
-    def was_started(self, rel: str) -> bool:
-        with self._lock:
-            return rel in self.started
-
     def close(self) -> None:
         with self._lock:
             if self._fh is not None:
@@ -585,28 +568,11 @@ def _format_bytes(size: int) -> str:
     return f"{size} B"
 
 
-def _open_worker_channels(client: paramiko.SSHClient, workers: int) -> list[paramiko.SFTPClient]:
-    channels = []
-    for _ in range(workers):
-        try:
-            channels.append(client.open_sftp())
-        except Exception:
-            if not channels:
-                raise
-            print(
-                f"Server allowed {len(channels)} upload channel(s), so continuing with that many.",
-                flush=True,
-            )
-            break
-    return channels
-
-
 def upload_tree(
-    client: paramiko.SSHClient,
+    sftp: paramiko.SFTPClient,
     local_root: Path,
     remote_root: str,
     progress: ProgressLog,
-    workers: int,
 ) -> None:
     print(f"Scanning {local_root} ...", flush=True)
     plan = []
@@ -643,80 +609,37 @@ def upload_tree(
             announced_resume = True
         pending.append((seen, local_path, remote_path, rel))
 
-    channels = _open_worker_channels(client, workers)
-    print(f"Uploading with {len(channels)} file(s) at a time.", flush=True)
-
     board = StatusBoard(len(files))
     board.add_resumed(resumed)
 
     known_dirs: set[str] = set()
     listings: dict[str, dict[str, paramiko.SFTPAttributes]] = {}
-    remote_lock = threading.Lock()
-    jobs: queue.Queue = queue.Queue()
-    stop = threading.Event()
-    errors: list[BaseException] = []
-
-    def handle(sftp: paramiko.SFTPClient, seen_no: int, local_path: Path, remote_path: str, rel: str) -> None:
-        parent = posixpath.dirname(remote_path)
-        name = posixpath.basename(remote_path)
-        with remote_lock:
+    try:
+        for _seen, local_path, remote_path, rel in pending:
+            parent = posixpath.dirname(remote_path)
+            name = posixpath.basename(remote_path)
             ensure_remote_dir(sftp, parent, known_dirs)
             existing = remote_listing(sftp, parent, listings).get(name)
-        if existing is not None and _is_dir(existing):
-            raise RuntimeError(f"Remote path exists and is a directory: {remote_path}")
-        # An interrupted transfer is marked started and must be sent again,
-        # even when a partial copy is already on the server.
-        if existing is not None and not progress.was_started(rel):
-            progress.mark_done(rel, durable=False)
-            board.finish_file(rel, uploaded=False)
-            return
-        size = local_path.stat().st_size
-        progress.mark_started(rel)
-        board.start_file(rel, local_path.name, size)
+            if existing is not None and _is_dir(existing):
+                raise SystemExit(f"Remote path exists and is a directory: {remote_path}")
+            # An interrupted transfer is marked started and must be sent again,
+            # even when a partial copy is already on the server.
+            if existing is not None and rel not in progress.started:
+                progress.mark_done(rel, durable=False)
+                board.finish_file(rel, uploaded=False)
+                continue
+            size = local_path.stat().st_size
+            progress.mark_started(rel)
+            board.start_file(rel, local_path.name, size)
 
-        def callback(transferred: int, total: int) -> None:
-            board.update_file(rel, transferred, total or size)
+            def callback(transferred: int, total: int, key: str = rel, fallback: int = size) -> None:
+                board.update_file(key, transferred, total or fallback)
 
-        sftp.put(str(local_path), remote_path, callback=callback)
-        progress.mark_done(rel)
-        board.finish_file(rel, uploaded=True)
-
-    def worker(sftp: paramiko.SFTPClient) -> None:
-        while not stop.is_set():
-            item = jobs.get()
-            try:
-                if item is None or stop.is_set():
-                    return
-                handle(sftp, *item)
-            except BaseException as exc:
-                errors.append(exc)
-                stop.set()
-                return
-            finally:
-                jobs.task_done()
-
-    threads = [
-        threading.Thread(target=worker, args=(sftp,), name=f"upload-{index}", daemon=True)
-        for index, sftp in enumerate(channels, start=1)
-    ]
-    try:
-        for thread in threads:
-            thread.start()
-        for item in pending:
-            if stop.is_set():
-                break
-            jobs.put(item)
-        for _ in channels:
-            jobs.put(None)
-        for thread in threads:
-            thread.join()
+            sftp.put(str(local_path), remote_path, callback=callback)
+            progress.mark_done(rel)
+            board.finish_file(rel, uploaded=True)
     finally:
-        for sftp in channels:
-            sftp.close()
         board.close()
-
-    if errors:
-        raise errors[0]
     print(
         f"Done. Uploaded {board.uploaded} file(s), skipped {board.skipped} existing file(s), "
         f"already finished {resumed} file(s)."
@@ -745,22 +668,20 @@ def main() -> None:
     error = None
     try:
         client = connect_ssh(settings)
-        progress = ProgressLog(
-            PROGRESS_FILE,
-            settings["ssh"]["host"],
-            settings["ssh"]["port"],
-            settings["remote_dir"],
-            settings["local_dir"],
-        )
-        upload_tree(
-            client,
-            settings["local_dir"],
-            settings["remote_dir"],
-            progress,
-            settings["workers"],
-        )
-        progress.finish()
-        progress = None
+        sftp = client.open_sftp()
+        try:
+            progress = ProgressLog(
+                PROGRESS_FILE,
+                settings["ssh"]["host"],
+                settings["ssh"]["port"],
+                settings["remote_dir"],
+                settings["local_dir"],
+            )
+            upload_tree(sftp, settings["local_dir"], settings["remote_dir"], progress)
+            progress.finish()
+            progress = None
+        finally:
+            sftp.close()
     except paramiko.AuthenticationException:
         error = "SSH authentication failed. Check the username and password."
     except paramiko.SSHException as exc:
