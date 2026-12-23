@@ -406,8 +406,15 @@ class StatusBoard:
                 f"skipped existing {self.skipped}   "
                 f"already finished {self.resumed}"
             ),
-            f"Now    {len(self.active)} file(s) uploading",
+            "Last   completed files",
         ]
+        if not self.recent:
+            lines.append("  none yet")
+        for status, name in self.recent:
+            if len(name) > 42:
+                name = name[:39] + "..."
+            lines.append(f"  {status:<8} {name}")
+        lines.append(f"Now    {len(self.active)} file(s) uploading")
         for item in self.active.values():
             size = item["size"]
             sent = item["sent"]
@@ -418,13 +425,6 @@ class StatusBoard:
             lines.append(
                 f"  {name:<42} {file_pct:5.1f}%  {_format_bytes(sent)} / {_format_bytes(size)}"
             )
-        lines.append("Last   completed files")
-        if not self.recent:
-            lines.append("  none yet")
-        for status, name in self.recent:
-            if len(name) > 42:
-                name = name[:39] + "..."
-            lines.append(f"  {status:<8} {name}")
         return lines
 
     def _draw(self, force: bool = False) -> None:
