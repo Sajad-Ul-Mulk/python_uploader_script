@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+upload_progress.txt
+settings.local.py
