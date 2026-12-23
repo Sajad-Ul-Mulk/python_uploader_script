@@ -350,6 +350,7 @@ class StatusBoard:
         self.skipped = 0
         self.resumed = 0
         self.active: dict[str, dict] = {}
+        self.recent: list[tuple[str, str]] = []
         self.lock = threading.Lock()
         self.live = sys.stdout.isatty()
         self.drawn_lines = 0
@@ -378,7 +379,7 @@ class StatusBoard:
             current["size"] = size or current["size"]
             self._draw()
 
-    def finish_file(self, key: str, uploaded: bool) -> None:
+    def finish_file(self, key: str, uploaded: bool, name: str) -> None:
         with self.lock:
             self.active.pop(key, None)
             self.completed += 1
@@ -386,6 +387,8 @@ class StatusBoard:
                 self.uploaded += 1
             else:
                 self.skipped += 1
+            self.recent.append(("uploaded" if uploaded else "skipped", name))
+            self.recent = self.recent[-5:]
             self._draw(force=True)
 
     def close(self) -> None:
@@ -415,6 +418,13 @@ class StatusBoard:
             lines.append(
                 f"  {name:<42} {file_pct:5.1f}%  {_format_bytes(sent)} / {_format_bytes(size)}"
             )
+        lines.append("Last   completed files")
+        if not self.recent:
+            lines.append("  none yet")
+        for status, name in self.recent:
+            if len(name) > 42:
+                name = name[:39] + "..."
+            lines.append(f"  {status:<8} {name}")
         return lines
 
     def _draw(self, force: bool = False) -> None:
@@ -626,7 +636,7 @@ def upload_tree(
             # even when a partial copy is already on the server.
             if existing is not None and rel not in progress.started:
                 progress.mark_done(rel, durable=False)
-                board.finish_file(rel, uploaded=False)
+                board.finish_file(rel, uploaded=False, name=local_path.name)
                 continue
             size = local_path.stat().st_size
             progress.mark_started(rel)
@@ -637,7 +647,7 @@ def upload_tree(
 
             sftp.put(str(local_path), remote_path, callback=callback)
             progress.mark_done(rel)
-            board.finish_file(rel, uploaded=True)
+            board.finish_file(rel, uploaded=True, name=local_path.name)
     finally:
         board.close()
     print(
